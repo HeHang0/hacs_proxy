@@ -2,8 +2,8 @@
 from homeassistant.components import system_health
 from homeassistant.core import HomeAssistant, callback
 
-from . import Proxy
-from .const import HACS_DOMAIN
+from . import Proxy, get_target_manager
+
 
 @callback
 def async_register(hass: HomeAssistant, register: system_health.SystemHealthRegistration) -> None:
@@ -13,10 +13,9 @@ def async_register(hass: HomeAssistant, register: system_health.SystemHealthRegi
 
 async def system_health_info(hass):
     """Get info for the info page."""
-    hacs = hass.data.get(HACS_DOMAIN)
+    manager = get_target_manager(hass)
 
-    data = {
-        "proxied": hacs is not None and isinstance(hacs.session, Proxy)
+    return {
+        "proxied": manager is not None
+        and isinstance(getattr(manager, "session", None), Proxy)
     }
-
-    return data

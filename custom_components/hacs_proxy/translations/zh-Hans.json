@@ -9,8 +9,8 @@
                     "enable": "启用代理",
                     "proxy": "代理地址"
                 },
-                "description": "为HACS设置代理",
-                "title": "HACS代理"
+                "description": "为 Home Assistant Marketplace 设置代理",
+                "title": "Marketplace代理"
             }
         }
     },
@@ -21,8 +21,8 @@
                     "enable": "启用代理",
                     "proxy": "代理地址"
                 },
-                "description": "为HACS设置代理",
-                "title": "HACS代理"
+                "description": "为 Home Assistant Marketplace 设置代理",
+                "title": "Marketplace代理"
             }
         }
     },

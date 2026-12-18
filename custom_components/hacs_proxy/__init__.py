@@ -4,11 +4,17 @@ from typing import Any
 
 from aiohttp.client import ClientSession
 from aiohttp.typedefs import StrOrURL
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntry
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from .const import CONF_ENABLE, CONF_PROXY, HACS_DOMAIN
+from .const import (
+    CONF_ENABLE,
+    CONF_PROXY,
+    HACS_DOMAIN,
+    MARKETPLACE_DOMAIN,
+)
 
 
 class Proxy:
@@ -24,7 +30,7 @@ class Proxy:
             kwargs.setdefault("proxy", self._proxy_info)
         return kwargs
 
-    # aiogithubapi calls session.request(), HACS itself calls session.get().
+    # aiogithubapi calls session.request(), the catalog client calls session.get().
     def request(self, method: str, url: StrOrURL, **kwargs: Any):
         return self._origin.request(method, url, **self._kwargs(kwargs))
 
@@ -54,14 +60,24 @@ class Proxy:
         return getattr(self._origin, name)
 
 
-def _session_targets(hacs: Any) -> list[tuple[Any, str]]:
-    """Return all (object, attribute) pairs where HACS keeps its HTTP session.
+def get_target_manager(hass: HomeAssistant) -> Any | None:
+    """Return the loaded Marketplace manager, or legacy HACS on older cores."""
+    for entry in hass.config_entries.async_loaded_entries(MARKETPLACE_DOMAIN):
+        if (manager := getattr(entry, "runtime_data", None)) is not None:
+            return manager
+    return hass.data.get(HACS_DOMAIN)
 
-    HACS 2.x keeps the aiohttp session in several places:
-    - hacs.session (used for file downloads)
-    - hacs.data_client._session (data-v2.hacs.xyz)
+
+def _session_targets(manager: Any) -> list[tuple[Any, str]]:
+    """Return all (object, attribute) pairs where the integration keeps its HTTP session.
+
+    Home Assistant Marketplace (the built-in replacement for HACS since 2026.11):
+    - manager.session (file downloads)
+    - manager.data_client._session (catalog client)
+    - manager.githubapi._session / manager.githubapi._client._session (aiogithubapi)
+
+    Legacy HACS 2.x additionally has:
     - hacs.github.client.session (legacy aiogithubapi GitHub client)
-    - hacs.githubapi._session / hacs.githubapi._client._session (new GitHub client)
     """
     targets: list[tuple[Any, str]] = []
 
@@ -69,18 +85,17 @@ def _session_targets(hacs: Any) -> list[tuple[Any, str]]:
         if obj is not None and hasattr(obj, attr):
             targets.append((obj, attr))
 
-    add(hacs, "session")
+    add(manager, "session")
+    add(getattr(manager, "data_client", None), "_session")
 
-    add(getattr(hacs, "data_client", None), "_session")
+    github_api = getattr(manager, "githubapi", None)
+    add(github_api, "_session")
+    add(getattr(github_api, "_client", None), "_session")
 
-    legacy_github = getattr(hacs, "github", None)
+    legacy_github = getattr(manager, "github", None)
     add(getattr(legacy_github, "client", None), "session")
     add(legacy_github, "_session")
     add(getattr(legacy_github, "_client", None), "_session")
-
-    github_api = getattr(hacs, "githubapi", None)
-    add(github_api, "_session")
-    add(getattr(github_api, "_client", None), "_session")
 
     return targets
 
@@ -90,32 +105,24 @@ def _read_config(config_entry: ConfigEntry) -> dict[str, Any]:
     return {**config_entry.data, **config_entry.options}
 
 
-def _install_proxy(hacs: Any, proxy: Proxy) -> None:
-    """Replace every session reference HACS holds with the proxy wrapper."""
-    for obj, attr in _session_targets(hacs):
+def _install_proxy(manager: Any, proxy: Proxy) -> None:
+    """Replace every session reference the integration holds with the wrapper."""
+    for obj, attr in _session_targets(manager):
         current = getattr(obj, attr, None)
         if isinstance(current, (ClientSession, Proxy)):
             setattr(obj, attr, proxy)
 
 
-def _remove_proxy(hacs: Any) -> None:
+def _remove_proxy(manager: Any) -> None:
     """Restore the original aiohttp sessions."""
-    for obj, attr in _session_targets(hacs):
+    for obj, attr in _session_targets(manager):
         current = getattr(obj, attr, None)
         if isinstance(current, Proxy):
             setattr(obj, attr, current._origin)
 
 
-async def async_initialize_integration(
-    hass: HomeAssistant,
-    config_entry: ConfigEntry | None = None,
-) -> bool:
-    """Initialize the integration."""
-    hacs = hass.data.get(HACS_DOMAIN)
-    if hacs is None:
-        raise ConfigEntryNotReady("HACS is not loaded")
-
-    config = _read_config(config_entry) if config_entry is not None else {}
+def _apply_proxy(manager: Any, config: dict[str, Any]) -> bool:
+    """Apply the configured proxy to a manager. Return False if impossible."""
     if not config.get(CONF_ENABLE):
         return True
 
@@ -123,12 +130,27 @@ async def async_initialize_integration(
     if not proxy_url:
         return True
 
-    session = getattr(hacs, "session", None)
+    session = getattr(manager, "session", None)
     origin = session._origin if isinstance(session, Proxy) else session
     if not isinstance(origin, ClientSession):
-        raise ConfigEntryNotReady("HACS HTTP session is not ready")
+        return False
 
-    _install_proxy(hacs, Proxy(origin, proxy_url))
+    _install_proxy(manager, Proxy(origin, proxy_url))
+    return True
+
+
+async def async_initialize_integration(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry | None = None,
+) -> bool:
+    """Initialize the integration."""
+    manager = get_target_manager(hass)
+    if manager is None:
+        raise ConfigEntryNotReady("Marketplace is not loaded")
+
+    config = _read_config(config_entry) if config_entry is not None else {}
+    if not _apply_proxy(manager, config):
+        raise ConfigEntryNotReady("Marketplace HTTP session is not ready")
     return True
 
 
@@ -137,16 +159,30 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     config_entry.async_on_unload(
         config_entry.add_update_listener(async_reload_entry)
     )
+
+    @callback
+    def _target_entry_changed(change_type: Any, entry: ConfigEntry) -> None:
+        """Re-apply the proxy when Marketplace is reloaded (e.g. options changed)."""
+        if entry.domain != MARKETPLACE_DOMAIN:
+            return
+        manager = getattr(entry, "runtime_data", None)
+        if manager is not None:
+            _apply_proxy(manager, _read_config(config_entry))
+
+    config_entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_CONFIG_ENTRY_CHANGED, _target_entry_changed
+        )
+    )
+
     return await async_initialize_integration(hass=hass, config_entry=config_entry)
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Handle removal of an entry."""
-    hacs = hass.data.get(HACS_DOMAIN)
-    if hacs is None:
-        return True
-
-    _remove_proxy(hacs)
+    manager = get_target_manager(hass)
+    if manager is not None:
+        _remove_proxy(manager)
     return True
 
 
